@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Homebase Feeder: send the aircraft your ADS-B receiver already hears to your Aeroframe account.
+
+It reads the aircraft.json that dump1090-fa, readsb, dump1090-mutability, or dump978-fa already
+write on this computer and posts it to Aeroframe (https://aerofra.me) every few seconds. It does
+not install, tune, or restart any decoder, and it never listens on a port.
+
+    homebase-feeder setup     find your decoders, sign in, and start the service
+    homebase-feeder status    is it feeding? (this station and your account's view)
+    homebase-feeder detect    which decoders are found, and how many aircraft they see
+    homebase-feeder run       the feed loop (the systemd service runs this)
+    homebase-feeder unlink    forget this station's feeder key and stop feeding
+
+Python 3.7+ standard library only. Copyright (c) Aeroframe Aviation LLC. MIT License.
+"""
+
+import argparse
+import getpass
+import gzip
+import json
+import os
+import platform
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "1.0.0"
+DEFAULT_SERVER = "https://aerofra.me"
+CONFIG_PATH = os.environ.get("HOMEBASE_FEEDER_CONFIG", "/etc/homebase-feeder/config.json")
+STATUS_PATH = os.environ.get("HOMEBASE_FEEDER_STATUS", "/run/homebase-feeder/status.json")
+SERVICE = "homebase-feeder"
+SERVICE_GROUP = "homebase-feeder"
+API = "/api/v1/homebase/feeder"
+
+# Aircraft not heard for this long are not sent (the server drops them too).
+MAX_SEEN_SECONDS = 60
+# A decoder whose aircraft.json has not changed for this long is treated as not running.
+STALE_SOURCE_SECONDS = 60
+DEFAULT_INTERVAL = 5
+HTTP_TIMEOUT = 15
+SOURCE_TIMEOUT = 3
+
+# Where decoders write aircraft.json, most direct first. Files under /run are read without a web
+# server; the URLs are the web interfaces (SkyAware, tar1090, dump1090's own) on this computer.
+CANDIDATES = [
+    ("1090", "readsb", "/run/readsb/aircraft.json"),
+    ("1090", "dump1090-fa", "/run/dump1090-fa/aircraft.json"),
+    ("1090", "dump1090-mutability", "/run/dump1090-mutability/aircraft.json"),
+    ("1090", "dump1090", "/run/dump1090/aircraft.json"),
+    ("1090", "tar1090", "http://127.0.0.1/tar1090/data/aircraft.json"),
+    ("1090", "SkyAware", "http://127.0.0.1/skyaware/data/aircraft.json"),
+    ("1090", "dump1090-fa", "http://127.0.0.1/dump1090-fa/data/aircraft.json"),
+    ("1090", "dump1090", "http://127.0.0.1/dump1090/data/aircraft.json"),
+    ("1090", "dump1090", "http://127.0.0.1:8080/data/aircraft.json"),
+    ("978", "dump978-fa", "/run/skyaware978/aircraft.json"),
+    ("978", "SkyAware978", "http://127.0.0.1/skyaware978/data/aircraft.json"),
+]
+
+_stop = False
+_reload = False
+
+
+# --------------------------------------------------------------------------- output helpers
+
+def log(msg):
+    """One line to stdout; journald adds the time when run as a service."""
+    if sys.stdout.isatty():
+        msg = time.strftime("%H:%M:%S ") + msg
+    print(msg, flush=True)
+
+
+def err(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def color(text, code):
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
+        return text
+    return "\033[%sm%s\033[0m" % (code, text)
+
+
+def ok(text):
+    return color(text, "32")
+
+
+def warn(text):
+    return color(text, "33")
+
+
+def bad(text):
+    return color(text, "31")
+
+
+def bold(text):
+    return color(text, "1")
+
+
+def ask(prompt, default=None):
+    suffix = " [%s]" % default if default not in (None, "") else ""
+    try:
+        answer = input("%s%s: " % (prompt, suffix)).strip()
+    except EOFError:
+        answer = ""
+    return answer if answer else (default or "")
+
+
+def ask_yes(prompt, default=True):
+    hint = "Y/n" if default else "y/N"
+    answer = ask("%s (%s)" % (prompt, hint)).lower()
+    if answer == "":
+        return default
+    return answer in ("y", "yes")
+
+
+# --------------------------------------------------------------------------- config
+
+def load_config(path=CONFIG_PATH):
+    try:
+        with open(path, "r") as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except PermissionError:
+        raise SystemExit(bad("Cannot read %s. Run with sudo." % path))
+    except ValueError as e:
+        raise SystemExit(bad("%s is not valid JSON: %s" % (path, e)))
+
+
+def save_config(cfg, path=CONFIG_PATH):
+    """Writes the config readable only by root and the service's group (it holds the feeder key)."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o750, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+    os.chmod(path, 0o640)
+    if os.geteuid() == 0:
+        try:
+            import grp
+            gid = grp.getgrnam(SERVICE_GROUP).gr_gid
+            os.chown(directory, 0, gid)
+            os.chown(path, 0, gid)
+        except (KeyError, ImportError):
+            pass
+
+
+def server_of(cfg):
+    return (os.environ.get("HOMEBASE_FEEDER_SERVER") or cfg.get("server") or DEFAULT_SERVER).rstrip("/")
+
+
+# --------------------------------------------------------------------------- reading decoders
+
+def _read_json(location):
+    """Reads JSON from a file path or an http(s) URL. Returns (data, age_seconds)."""
+    if location.startswith("http://") or location.startswith("https://"):
+        req = urllib.request.Request(location, headers={"User-Agent": "homebase-feeder/" + VERSION})
+        with urllib.request.urlopen(req, timeout=SOURCE_TIMEOUT) as r:
+            raw = r.read(32 * 1024 * 1024)
+        data = json.loads(raw.decode("utf-8", "replace"))
+        age = None
+    else:
+        path = location[7:] if location.startswith("file://") else location
+        with open(path, "rb") as f:
+            raw = f.read(32 * 1024 * 1024)
+        data = json.loads(raw.decode("utf-8", "replace"))
+        age = max(0.0, time.time() - os.path.getmtime(path))
+    if isinstance(data, dict) and isinstance(data.get("now"), (int, float)):
+        age = max(0.0, time.time() - float(data["now"]))
+    return data, age
+
+
+def read_source(src):
+    """
+    Reads one decoder. Returns (aircraft list, status dict). The status is what the account shows
+    under Decoders: whether it worked, why not, and the decoder's counters.
+    """
+    status = {"kind": src.get("kind", "1090"), "name": src.get("name"), "url": src["url"],
+              "ok": False, "error": None, "messages": None, "aircraft": None, "age_seconds": None}
+    try:
+        data, age = _read_json(src["url"])
+    except FileNotFoundError:
+        status["error"] = "aircraft.json not found (is the decoder running?)"
+        return [], status
+    except PermissionError:
+        status["error"] = "permission denied reading aircraft.json"
+        return [], status
+    except urllib.error.HTTPError as e:
+        status["error"] = "HTTP %s from the decoder's web page" % e.code
+        return [], status
+    except (urllib.error.URLError, socket.timeout, ConnectionError) as e:
+        reason = getattr(e, "reason", e)
+        status["error"] = "cannot reach the decoder (%s)" % reason
+        return [], status
+    except ValueError:
+        status["error"] = "aircraft.json is not valid JSON"
+        return [], status
+    except OSError as e:
+        status["error"] = str(e)[:150]
+        return [], status
+
+    if not isinstance(data, dict) or not isinstance(data.get("aircraft"), list):
+        status["error"] = "no aircraft list in the JSON"
+        return [], status
+    status["age_seconds"] = round(age, 1) if age is not None else None
+    if isinstance(data.get("messages"), (int, float)):
+        status["messages"] = int(data["messages"])
+    if age is not None and age > STALE_SOURCE_SECONDS:
+        status["error"] = "aircraft.json has not changed for %d s (is the decoder running?)" % age
+        status["aircraft"] = 0
+        return [], status
+
+    kind = status["kind"]
+    out = []
+    for a in data["aircraft"]:
+        if not isinstance(a, dict) or "hex" not in a:
+            continue
+        seen = a.get("seen", 0)
+        if isinstance(seen, (int, float)) and seen > MAX_SEEN_SECONDS:
+            continue
+        a = dict(a)
+        a["src"] = kind
+        out.append(a)
+    status["ok"] = True
+    status["aircraft"] = len(out)
+    return out, status
+
+
+def read_receiver(sources):
+    """The antenna's position from a decoder's receiver.json (next to aircraft.json), if it has one."""
+    for src in sources:
+        url = src["url"]
+        if not url.endswith("aircraft.json"):
+            continue
+        try:
+            data, _ = _read_json(url[: -len("aircraft.json")] + "receiver.json")
+        except Exception:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("lat"), (int, float)) and isinstance(data.get("lon"), (int, float)):
+            if data["lat"] == 0 and data["lon"] == 0:
+                continue
+            return {"lat": round(float(data["lat"]), 5), "lon": round(float(data["lon"]), 5)}
+    return None
+
+
+def detect_sources(extra=None):
+    """Finds one working decoder per band (1090 and 978), plus any given with --source."""
+    found = []
+    seen_kinds = set()
+    for kind, name, url in CANDIDATES:
+        if kind in seen_kinds:
+            continue
+        _, status = read_source({"kind": kind, "name": name, "url": url})
+        if status["ok"]:
+            found.append({"kind": kind, "name": name, "url": url})
+            seen_kinds.add(kind)
+    for item in extra or []:
+        kind, url = ("978", item[4:]) if item.startswith("978:") else ("1090", item[5:] if item.startswith("1090:") else item)
+        if not any(s["url"] == url for s in found):
+            found.append({"kind": kind, "name": "custom", "url": url})
+    return found
+
+
+# --------------------------------------------------------------------------- talking to Aeroframe
+
+class ApiError(Exception):
+    def __init__(self, status, code, message, retry_after=None):
+        Exception.__init__(self, message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.retry_after = retry_after
+
+
+def platform_text():
+    bits = []
+    try:
+        with open("/proc/device-tree/model", "rb") as f:
+            bits.append(f.read().decode("utf-8", "replace").strip("\x00 \n"))
+    except OSError:
+        pass
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    bits.append(line.split("=", 1)[1].strip().strip('"'))
+                    break
+    except OSError:
+        pass
+    bits.append("%s %s" % (platform.system(), platform.machine()))
+    return " · ".join(b for b in bits if b)[:120]
+
+
+def user_agent():
+    return "homebase-feeder/%s (Python %s; %s)" % (VERSION, platform.python_version(), platform.machine())
+
+
+def api(server, method, path, body=None, key=None, compress=False):
+    url = server + API + path
+    data = None
+    headers = {"Accept": "application/json", "User-Agent": user_agent()}
+    if body is not None:
+        data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        if compress:
+            data = gzip.compress(data, compresslevel=6)
+            headers["Content-Encoding"] = "gzip"
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    context = None
+    if os.environ.get("HOMEBASE_FEEDER_INSECURE") == "1":
+        context = ssl._create_unverified_context()  # local development servers only
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT, context=context) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw.decode("utf-8")) if raw else {})
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        code, message = "http_%d" % e.code, "HTTP %d from %s" % (e.code, server)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+                code = payload["error"].get("code", code)
+                message = payload["error"].get("message", message)
+        except ValueError:
+            pass
+        retry = e.headers.get("Retry-After") if e.headers else None
+        raise ApiError(e.code, code, message, int(retry) if retry and retry.isdigit() else None)
+    except (urllib.error.URLError, socket.timeout, ConnectionError, ssl.SSLError) as e:
+        raise ApiError(0, "network", "cannot reach %s (%s)" % (server, getattr(e, "reason", e)))
+
+
+# --------------------------------------------------------------------------- the feed loop
+
+def build_report(sources, cfg, settings, enabled):
+    aircraft = []
+    statuses = []
+    for src in sources:
+        found, status = read_source(src)
+        statuses.append(status)
+        # UAT left out in the account: the decoder's health is still reported, its aircraft are not.
+        if enabled and not (src.get("kind") == "978" and not settings.get("include_uat", True)):
+            aircraft.extend(found)
+    if not settings.get("include_mlat", True):
+        aircraft = [a for a in aircraft if "lat" not in (a.get("mlat") or [])]
+    report = {
+        "now": round(time.time(), 1),
+        "feeder": {"version": VERSION, "hostname": socket.gethostname()[:120], "platform": platform_text()},
+        "sources": statuses,
+        "aircraft": aircraft if enabled else [],
+        "share_location": bool(cfg.get("share_location")),
+    }
+    # The antenna's position is precise location (often someone's home): sent only when setup was
+    # told to share it (Aeroframe Privacy Policy, section 7). A location typed in the account is kept there.
+    if cfg.get("share_location"):
+        receiver = cfg.get("receiver") or read_receiver(sources)
+        if receiver:
+            report["receiver"] = receiver
+    return report
+
+
+def write_status(state):
+    try:
+        os.makedirs(os.path.dirname(STATUS_PATH), exist_ok=True)
+        tmp = STATUS_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, STATUS_PATH)
+    except OSError:
+        pass
+
+
+def _on_signal(signum, _frame):
+    global _stop, _reload
+    if signum == signal.SIGHUP:
+        _reload = True
+    else:
+        _stop = True
+
+
+def _sleep(seconds):
+    end = time.monotonic() + seconds
+    while not _stop and not _reload and time.monotonic() < end:
+        time.sleep(min(0.5, max(0.0, end - time.monotonic())))
+
+
+def run(args):
+    global _reload
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGHUP, _on_signal)
+
+    cfg = load_config(args.config)
+    key = cfg.get("feeder_key")
+    if not key:
+        err("No feeder key in %s. Run: sudo homebase-feeder setup" % args.config)
+        return 78  # EX_CONFIG: systemd does not restart on this (see the unit file)
+    server = server_of(cfg)
+    sources = cfg.get("sources") or detect_sources()
+    if not sources:
+        log("No decoder found. Reporting anyway so your account shows 'Receiver not responding'. "
+            "Run: sudo homebase-feeder detect")
+    interval = DEFAULT_INTERVAL
+    settings = {"include_uat": True, "include_mlat": True}
+    enabled = True
+    backoff = 0
+    last_state = None
+    summary_at = time.monotonic() + 300
+    reports = 0
+    aircraft_total = 0
+
+    log("Homebase Feeder %s sending to %s from %d decoder(s): %s" % (
+        VERSION, server, len(sources), ", ".join("%s %s" % (s["kind"], s["url"]) for s in sources) or "none"))
+    try:
+        _, conf = api(server, "GET", "/config", key=key)
+        enabled = bool(conf.get("enabled", True))
+        interval = int(conf.get("interval", DEFAULT_INTERVAL))
+        settings.update(conf.get("settings") or {})
+        log("Feeder \"%s\" in %s. %s" % (conf.get("feeder", {}).get("name"), (conf.get("organization") or {}).get("name"),
+                                        "Feeding." if enabled else "Turned off in the account; checking in every minute."))
+    except ApiError as e:
+        log("Could not fetch settings yet: %s" % e.message)
+
+    while not _stop:
+        if _reload:
+            _reload = False
+            cfg = load_config(args.config)
+            key = cfg.get("feeder_key") or key
+            server = server_of(cfg)
+            sources = cfg.get("sources") or detect_sources()
+            log("Reloaded %s." % args.config)
+        started = time.monotonic()
+        report = build_report(sources, cfg, settings, enabled)
+        state = {"pid": os.getpid(), "version": VERSION, "server": server, "updated_at": time.time(),
+                 "sources": report["sources"], "aircraft": len(report["aircraft"])}
+        try:
+            _, answer = api(server, "POST", "/report", report, key=key, compress=True)
+            backoff = 0
+            was_enabled = enabled
+            enabled = bool(answer.get("enabled", True))
+            interval = max(1, min(300, int(answer.get("interval", interval))))
+            settings.update(answer.get("settings") or {})
+            reports += 1
+            aircraft_total += len(report["aircraft"])
+            working = sum(1 for s in report["sources"] if s["ok"])
+            current = "feeding" if enabled and (working or not report["sources"]) else ("off" if not enabled else "no_receiver")
+            if current != last_state or was_enabled != enabled:
+                if current == "feeding":
+                    log("Feeding: %d aircraft from %d decoder(s)." % (len(report["aircraft"]), working))
+                elif current == "off":
+                    log("Turned off in your Aeroframe account. Nothing is sent but check-ins; it resumes when turned on.")
+                else:
+                    log("Online, but no decoder is responding: %s" % "; ".join(
+                        "%s: %s" % (s["url"], s["error"]) for s in report["sources"] if s["error"]))
+                last_state = current
+            state.update({"state": current, "last_report_at": time.time(), "last_error": None, "interval": interval})
+        except ApiError as e:
+            state.update({"state": "error", "last_error": e.message, "error_code": e.code})
+            if e.code in ("invalid_key", "unauthorized"):
+                log("Aeroframe does not recognize this station's key: %s" % e.message)
+                wait = 300
+            elif e.code in ("app_not_added", "payment_required"):
+                log("Aeroframe is not accepting data for this organization: %s" % e.message)
+                wait = 300
+            elif e.status == 429:
+                wait = max(interval * 2, e.retry_after or 0)
+            elif e.status == 413 or e.code == "validation_error":
+                log("Aeroframe refused a report: %s" % e.message)
+                wait = interval
+            else:
+                backoff = min(120, max(5, backoff * 2 or 5))
+                if last_state != "error":
+                    log("Cannot send to Aeroframe (%s); retrying, every %d s at most." % (e.message, backoff))
+                wait = backoff
+            last_state = "error"
+            write_status(state)
+            _sleep(wait)
+            continue
+        write_status(state)
+        if time.monotonic() >= summary_at:
+            log("Last 5 min: %d reports, %.0f aircraft on average." % (reports, aircraft_total / reports if reports else 0))
+            summary_at = time.monotonic() + 300
+            reports = aircraft_total = 0
+        _sleep(max(0.0, interval - (time.monotonic() - started)))
+    log("Stopped.")
+    return 0
+
+
+# --------------------------------------------------------------------------- setup
+
+def require_root():
+    if os.geteuid() != 0:
+        raise SystemExit(bad("Setup changes %s and the system service. Run it with sudo:\n  sudo homebase-feeder setup" % CONFIG_PATH))
+
+
+def systemd_available():
+    return os.path.isdir("/run/systemd/system")
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+
+
+def print_sources(sources):
+    if not sources:
+        print("  " + warn("No decoder found."))
+        return
+    for s in sources:
+        _, st = read_source(s)
+        band = "978 MHz UAT" if s["kind"] == "978" else "1090 MHz   "
+        if st["ok"]:
+            print("  %s %s  %-20s %s  (%d aircraft)" % (ok("✓"), band, s["name"], s["url"], st["aircraft"] or 0))
+        else:
+            print("  %s %s  %-20s %s  %s" % (bad("✗"), band, s["name"], s["url"], st["error"]))
+
+
+def pair(server, name, sources):
+    """Signs the station in from the account (device flow). Returns (key, feeder config)."""
+    _, start = api(server, "POST", "/pair", {
+        "name": name, "hostname": socket.gethostname(), "platform": platform_text(), "version": VERSION,
+        "sources": [read_source(s)[1] for s in sources],
+    })
+    code = start["user_code"]
+    link = start.get("verification_uri_complete") or start["verification_uri"]
+    width = max(len(link), 40) + 4
+    print()
+    print("  " + "─" * width)
+    print("  " + bold("Approve this station in your Aeroframe account"))
+    print()
+    print("  1. Open  " + bold(start["verification_uri"]))
+    print("  2. Enter " + bold(color(code, "36")))
+    print()
+    print("  Or open: " + link)
+    print("  " + "─" * width)
+    print()
+    interval = int(start.get("interval", 5))
+    deadline = time.monotonic() + int(start.get("expires_in", 900))
+    spinner = "|/-\\"
+    i = 0
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        try:
+            status, answer = api(server, "POST", "/pair/token", {"device_code": start["device_code"]})
+        except ApiError as e:
+            if e.code == "slow_down":
+                interval += 2
+                continue
+            if e.code == "access_denied":
+                raise SystemExit(bad("Declined in the account. Nothing was changed."))
+            if e.code == "expired_token":
+                raise SystemExit(bad("The code expired. Run setup again for a new one."))
+            if e.status == 0:
+                continue  # a network hiccup; keep waiting
+            raise SystemExit(bad("Sign-in failed: %s" % e.message))
+        if status == 200 and answer.get("feeder_key"):
+            if sys.stdout.isatty():
+                print("\r" + " " * 60 + "\r", end="")
+            return answer["feeder_key"], answer.get("feeder") or {}
+        if sys.stdout.isatty():
+            print("\r  Waiting for approval %s " % spinner[i % 4], end="", flush=True)
+            i += 1
+    raise SystemExit(bad("\nThe code expired. Run setup again for a new one."))
+
+
+def check_key(server, key):
+    try:
+        _, conf = api(server, "GET", "/config", key=key)
+        return conf
+    except ApiError as e:
+        raise SystemExit(bad("That key did not work: %s" % e.message))
+
+
+def setup(args):
+    require_root()
+    cfg = load_config(args.config)
+    server = (args.server or server_of(cfg)).rstrip("/")
+    if server.startswith("http://") and not any(h in server for h in ("127.0.0.1", "localhost", ".ddev.site")):
+        print(warn("Warning: %s is not HTTPS; the feeder key would travel unencrypted." % server))
+
+    print(bold("Homebase Feeder %s setup" % VERSION))
+    print("Sends the aircraft this station already receives to your Aeroframe account. Nothing else is installed or changed.\n")
+
+    # 1. Decoders
+    print(bold("1. Decoders"))
+    sources = detect_sources(args.source)
+    if cfg.get("sources") and not args.source and not args.redetect:
+        kept = [s for s in cfg["sources"] if read_source(s)[1]["ok"]]
+        if kept:
+            sources = cfg["sources"]
+    print_sources(sources)
+    if not sources:
+        print("  Homebase Feeder needs dump1090-fa, readsb, dump1090-mutability, or dump978-fa already running.")
+        print("  If yours writes aircraft.json somewhere else, run setup with --source <path or URL>.")
+        if args.yes or not ask_yes("  Continue anyway? Your account will show 'Receiver not responding' until one is found", False):
+            raise SystemExit(1)
+    print()
+
+    # 2. Location (opt-in: it is precise location, often someone's home)
+    print(bold("2. Antenna location"))
+    receiver = read_receiver(sources)
+    manual = cfg.get("receiver")
+    share = bool(cfg.get("share_location"))
+    if args.lat is not None and args.lon is not None:
+        manual = {"lat": round(args.lat, 5), "lon": round(args.lon, 5)}
+        share = True
+        print("  Sharing %.5f, %.5f from the command line." % (args.lat, args.lon))
+    elif args.no_share_location:
+        share, manual = False, None
+    elif args.share_location:
+        share = True
+    elif not args.yes and sys.stdin.isatty():
+        print("  Sharing the antenna's location lets your account show range and each aircraft's distance.")
+        print("  People in your organization with Homebase access can see it. It's optional, and you can")
+        print("  change your mind later by running setup again or by entering a location in your account.")
+        if receiver:
+            print("  Your decoder reports %.5f, %.5f." % (receiver["lat"], receiver["lon"]))
+        share = ask_yes("  Share the antenna location with Aeroframe", share)
+        if share and not receiver and not manual:
+            typed = ask("  Latitude, longitude (e.g. 42.88, -85.52), or Enter to skip")
+            if typed:
+                try:
+                    lat, lon = [float(x) for x in typed.replace(" ", "").split(",")[:2]]
+                    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                        raise ValueError
+                    manual = {"lat": round(lat, 5), "lon": round(lon, 5)}
+                except ValueError:
+                    print("  " + warn("Not a position; skipped. You can set it in your account."))
+    if receiver and share:
+        manual = None  # the decoder's own position stays current if the antenna moves
+    if not share:
+        manual = None
+    print("  " + ("Sharing the antenna location." if share else "Not sharing the antenna location."))
+    print()
+
+    # 3. Sign in
+    print(bold("3. Sign in"))
+    key = args.key
+    feeder = None
+    if not key and cfg.get("feeder_key") and not args.relink:
+        conf = None
+        try:
+            _, conf = api(server, "GET", "/config", key=cfg["feeder_key"])
+        except ApiError:
+            conf = None
+        if conf and (args.yes or ask_yes("  This station is already \"%s\" in %s. Keep it" % (
+                conf.get("feeder", {}).get("name"), (conf.get("organization") or {}).get("name")), True)):
+            key, feeder = cfg["feeder_key"], conf
+    if not key:
+        choice = "1"
+        if not args.yes and sys.stdin.isatty():
+            print("  1) Sign in with your Aeroframe account (recommended)")
+            print("  2) Use a feeder key from Homebase → Feeders → Add a feeder")
+            choice = ask("  Choose", "1")
+        if choice == "2":
+            key = getpass.getpass("  Feeder key (hbf_…, hidden): ").strip()
+        else:
+            default_name = args.name or socket.gethostname()
+            name = default_name if (args.yes or not sys.stdin.isatty()) else ask("  Name for this station", default_name)
+            key, feeder = pair(server, name, sources)
+    if not key.startswith("hbf_"):
+        raise SystemExit(bad("Feeder keys start with hbf_. Copy it from Homebase → Feeders in your account."))
+    if feeder is None or "organization" not in feeder:
+        feeder = check_key(server, key)
+    org = (feeder.get("organization") or {}).get("name")
+    print("  " + ok("✓") + " Signed in as feeder \"%s\"%s." % ((feeder.get("feeder") or {}).get("name"), " in " + org if org else ""))
+    if feeder.get("homebase") is False:
+        print("  " + warn("Homebase is not on for this organization, so data won't be kept until an owner adds it."))
+    print()
+
+    cfg.update({
+        "server": server,
+        "feeder_key": key,
+        "feeder_id": (feeder.get("feeder") or {}).get("id"),
+        "feeder_name": (feeder.get("feeder") or {}).get("name"),
+        "organization": org,
+        "sources": sources,
+        "configured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "version": VERSION,
+    })
+    cfg["share_location"] = share
+    if manual:
+        cfg["receiver"] = manual
+    else:
+        cfg.pop("receiver", None)
+    save_config(cfg, args.config)
+    print("  Saved %s" % args.config)
+
+    # 4. Service
+    print(bold("\n4. Service"))
+    if args.no_start:
+        print("  Not started (--no-start). Start it with: sudo systemctl enable --now %s" % SERVICE)
+    elif systemd_available():
+        if systemctl("cat", SERVICE).returncode != 0:
+            print("  " + warn("The %s service isn't installed. Run ./install.sh from the repository, or run: homebase-feeder run" % SERVICE))
+        else:
+            systemctl("enable", SERVICE)
+            res = systemctl("restart", SERVICE)
+            if res.returncode == 0:
+                print("  " + ok("✓") + " %s is running and starts at boot." % SERVICE)
+            else:
+                print("  " + bad("Could not start %s:" % SERVICE) + " " + res.stdout.strip())
+    else:
+        print("  systemd not found. Run 'homebase-feeder run' under your own supervisor (runit, s6, a container).")
+
+    print()
+    print(ok("Done.") + " Check it with: homebase-feeder status")
+    print("Your feeders: %s/homebase/feeders" % server)
+    return 0
+
+
+# --------------------------------------------------------------------------- other commands
+
+def status(args):
+    cfg = load_config(args.config)
+    server = server_of(cfg)
+    print(bold("Homebase Feeder %s" % VERSION))
+    if not cfg.get("feeder_key"):
+        print(warn("Not set up.") + " Run: sudo homebase-feeder setup")
+        return 1
+    print("Feeder:    %s (id %s)%s" % (cfg.get("feeder_name"), cfg.get("feeder_id"), " in " + cfg["organization"] if cfg.get("organization") else ""))
+    print("Server:    %s" % server)
+
+    if systemd_available():
+        active = systemctl("is-active", SERVICE).stdout.strip()
+        print("Service:   %s" % (ok(active) if active == "active" else bad(active or "unknown")))
+
+    try:
+        with open(STATUS_PATH) as f:
+            st = json.load(f)
+        age = time.time() - st.get("last_report_at", 0) if st.get("last_report_at") else None
+        line = "%s, last report %s" % (st.get("state"), ("%d s ago" % age) if age is not None else "never")
+        if st.get("last_error"):
+            line += " (" + st["last_error"] + ")"
+        print("Locally:   %s, %s aircraft" % (line, st.get("aircraft")))
+    except (OSError, ValueError):
+        print("Locally:   no status yet (the service writes %s)" % STATUS_PATH)
+
+    print("Decoders:")
+    print_sources(cfg.get("sources") or [])
+
+    try:
+        _, conf = api(server, "GET", "/config", key=cfg["feeder_key"])
+        st = conf.get("status") or {}
+        tone = {"success": ok, "warning": warn, "danger": bad}.get(st.get("tone"), lambda t: t)
+        print("Account:   %s. %s" % (tone(st.get("label", "?")), st.get("detail", "")))
+        if conf.get("homebase") is False:
+            print("           " + warn("Homebase is not on for this organization."))
+    except ApiError as e:
+        print("Account:   " + bad(e.message))
+        return 1
+    return 0
+
+
+def detect(args):
+    cfg = load_config(args.config) if os.path.exists(args.config) and os.access(args.config, os.R_OK) else {}
+    print(bold("Configured decoders:") if cfg.get("sources") else bold("No decoders configured yet."))
+    if cfg.get("sources"):
+        print_sources(cfg["sources"])
+    print(bold("Found on this computer now:"))
+    print_sources(detect_sources(args.source))
+    receiver = read_receiver(detect_sources())
+    if receiver:
+        print("Antenna (receiver.json): %.5f, %.5f" % (receiver["lat"], receiver["lon"]))
+    return 0
+
+
+def unlink(args):
+    require_root()
+    cfg = load_config(args.config)
+    if not cfg.get("feeder_key"):
+        print("This station isn't linked.")
+        return 0
+    if not args.yes and not ask_yes("Forget feeder \"%s\" on this station and stop feeding" % cfg.get("feeder_name"), False):
+        return 1
+    if systemd_available():
+        systemctl("disable", "--now", SERVICE)
+    for k in ("feeder_key", "feeder_id", "feeder_name", "organization"):
+        cfg.pop(k, None)
+    save_config(cfg, args.config)
+    print("Done. The feeder is still listed in your account; remove it there under Homebase → Feeders.")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="homebase-feeder", description="Send your ADS-B receiver's aircraft to your Aeroframe account.")
+    parser.add_argument("--config", default=CONFIG_PATH, help="config file (default %(default)s)")
+    parser.add_argument("--version", action="version", version="homebase-feeder " + VERSION)
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("setup", help="find decoders, sign in, and start the service")
+    p.add_argument("--key", help="use this feeder key (hbf_…) instead of signing in")
+    p.add_argument("--name", help="name for a new feeder (default: the hostname)")
+    p.add_argument("--server", help="Aeroframe server (default %s)" % DEFAULT_SERVER)
+    p.add_argument("--source", action="append", metavar="PATH_OR_URL",
+                   help="a decoder's aircraft.json; prefix 978: for UAT. Repeatable")
+    p.add_argument("--lat", type=float, help="antenna latitude, when the decoder doesn't report it")
+    p.add_argument("--lon", type=float, help="antenna longitude")
+    p.add_argument("--share-location", action="store_true", help="share the antenna location (from receiver.json)")
+    p.add_argument("--no-share-location", action="store_true", help="don't share the antenna location (the default with --yes)")
+    p.add_argument("--relink", action="store_true", help="sign in again even if this station is already linked")
+    p.add_argument("--redetect", action="store_true", help="look for decoders again instead of keeping the saved ones")
+    p.add_argument("--no-start", action="store_true", help="save the config but don't start the service")
+    p.add_argument("-y", "--yes", action="store_true", help="don't ask; take the defaults")
+    p.set_defaults(func=setup)
+
+    p = sub.add_parser("run", help="run the feed loop in the foreground (the service does this)")
+    p.set_defaults(func=run)
+
+    p = sub.add_parser("status", help="show whether this station is feeding")
+    p.set_defaults(func=status)
+
+    p = sub.add_parser("detect", help="show the decoders found on this computer")
+    p.add_argument("--source", action="append", metavar="PATH_OR_URL", help="also try this aircraft.json")
+    p.set_defaults(func=detect)
+
+    p = sub.add_parser("unlink", help="forget this station's feeder key and stop the service")
+    p.add_argument("-y", "--yes", action="store_true")
+    p.set_defaults(func=unlink)
+
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 2
+    try:
+        return args.func(args) or 0
+    except KeyboardInterrupt:
+        print()
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,35 @@
+[Unit]
+Description=Homebase Feeder (sends this station's ADS-B aircraft to Aeroframe)
+Documentation=https://github.com/aeroframe/homebase-feeder
+Wants=network-online.target
+After=network-online.target readsb.service dump1090-fa.service dump1090-mutability.service dump978-fa.service
+
+[Service]
+Type=simple
+User=homebase-feeder
+Group=homebase-feeder
+ExecStart=/usr/local/bin/homebase-feeder run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=15
+# 78 (EX_CONFIG): not set up yet. Run "sudo homebase-feeder setup" instead of restarting forever.
+RestartPreventExitStatus=78
+RuntimeDirectory=homebase-feeder
+RuntimeDirectoryMode=0755
+Nice=5
+
+# It only reads aircraft.json and makes outgoing HTTPS requests, so it gets little else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
